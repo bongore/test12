@@ -7,6 +7,7 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "ws": "^8.18.3"
+    "ws": "^8.18.3",
+    "viem": "2.48.4"
   }
 }

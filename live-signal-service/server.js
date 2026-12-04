@@ -1,6 +1,9 @@
 const http = require("http");
 const WebSocket = require("ws");
 const fs = require("fs");
+const crypto = require("crypto");
+const { verifyMessage } = require("viem");
+const { isTeacher: isVerifiedTeacher } = require("./reward-label-auth");
 const path = require("path");
 
 const PORT = Number(process.env.PORT || process.env.LIVE_SIGNAL_PORT || 3001);
@@ -8,12 +11,18 @@ const HEARTBEAT_TIMEOUT_MS = 180 * 1000;
 const MAX_REACTION_HISTORY = 20;
 const BLOCKED_MESSAGE_PATTERNS = [/ばか/i, /あほ/i, /死ね/i, /殺す/i, /くそ/i, /fuck/i, /shit/i, /bitch/i, /(.)\1{7,}/];
 const REACTION_KEYS = ["understood", "repeat", "slow", "fast"];
-const STATE_FILE_PATH = path.join(__dirname, ".live-board-state.json");
+const configuredStateFile = String(process.env.LIVE_SIGNAL_STATE_FILE || "").trim();
+if (configuredStateFile && !path.isAbsolute(configuredStateFile)) {
+    throw new Error("LIVE_SIGNAL_STATE_FILE must be an absolute path");
+}
+const STATE_FILE_PATH = configuredStateFile || path.join(__dirname, ".live-board-state.json");
 const MAX_ACTIVITY_LOGS = 30000;
 let tokenGrantLedger = {};
 let rewardPayoutEntries = [];
 let surveyRewardEntries = [];
 let deletedQuizzes = {};
+let manualRewardLabels = {};
+const rewardLabelChallenges = new Map();
 let pendingCreatedQuizzes = {};
 let activityLogs = [];
 
@@ -207,6 +216,11 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    if (req.url === "/manual-reward-labels" && req.method === "GET") {
+        writeJson(res, 200, { ok: true, labels: manualRewardLabels });
+        return;
+    }
+
     if (req.url === "/deleted-quizzes" && req.method === "GET") {
         writeJson(res, 200, { ok: true, deletedQuizzes });
         return;
@@ -302,6 +316,47 @@ const server = http.createServer((req, res) => {
             .catch(() => {
                 writeJson(res, 400, { ok: false, error: "invalid_json" });
             });
+        return;
+    }
+
+    // Labels are display metadata. Every update requires a fresh teacher signature.
+    if (req.url === "/manual-reward-labels/challenge" && req.method === "POST") {
+        readRequestBody(req).then((body) => {
+            const source = String(body?.sourceAddress || "").trim().toLowerCase();
+            const actor = String(body?.actorAddress || "").trim().toLowerCase();
+            const quizId = Number(body?.quizId);
+            const origin = String(req.headers.origin || "");
+            if (!/^0x[0-9a-f]{40}$/.test(source) || !/^0x[0-9a-f]{40}$/.test(actor) || !Number.isSafeInteger(quizId) || quizId < 0 || typeof body?.marked !== "boolean" || !origin) {
+                writeJson(res, 400, { ok: false, error: "invalid_payload" }); return;
+            }
+            for (const [id, challenge] of rewardLabelChallenges) if (challenge.expiresAt <= Date.now()) rewardLabelChallenges.delete(id);
+            if (rewardLabelChallenges.size >= 1000) { writeJson(res, 429, { ok: false, error: "authentication_busy" }); return; }
+            const id = crypto.randomBytes(32).toString("hex");
+            const expiresAt = Date.now() + 120000;
+            const message = `Web3 Quiz manual reward label\nOrigin: ${origin}\nWallet: ${actor}\nChain ID: 80002\nQuiz contract: ${source}\nQuiz ID: ${quizId}\nMarked: ${body.marked}\nNonce: ${id}\nExpires: ${new Date(expiresAt).toISOString()}\nDisplay only. No transaction or token transfer.`;
+            rewardLabelChallenges.set(id, { source, actor, quizId, marked: body.marked, origin, expiresAt, message });
+            writeJson(res, 200, { ok: true, id, expiresAt, message });
+        }).catch(() => writeJson(res, 400, { ok: false, error: "invalid_json" }));
+        return;
+    }
+    if (req.url === "/manual-reward-labels" && req.method === "POST") {
+        readRequestBody(req).then(async (body) => {
+            const challenge = rewardLabelChallenges.get(body?.id);
+            rewardLabelChallenges.delete(body?.id);
+            if (!challenge || challenge.expiresAt <= Date.now() || challenge.origin !== req.headers.origin) { writeJson(res, 401, { ok: false, error: "invalid_challenge" }); return; }
+            if (!await verifyMessage({ address: challenge.actor, message: challenge.message, signature: body?.signature }).catch(() => false)) { writeJson(res, 401, { ok: false, error: "invalid_signature" }); return; }
+            if (!await isVerifiedTeacher(challenge.actor)) { writeJson(res, 403, { ok: false, error: "teacher_required" }); return; }
+            const key = `${challenge.source}:${challenge.quizId}`;
+            const previous = manualRewardLabels[key];
+            if (challenge.marked) manualRewardLabels[key] = { markedAt: new Date().toISOString(), markedBy: challenge.actor };
+            else delete manualRewardLabels[key];
+            if (!persistState()) {
+                if (previous) manualRewardLabels[key] = previous;
+                else delete manualRewardLabels[key];
+                writeJson(res, 503, { ok: false, error: "storage_unavailable" }); return;
+            }
+            writeJson(res, 200, { ok: true, labels: manualRewardLabels });
+        }).catch(() => writeJson(res, 503, { ok: false, error: "teacher_check_unavailable" }));
         return;
     }
 
@@ -562,6 +617,7 @@ function persistState() {
             rewardPayoutEntries,
             surveyRewardEntries,
             deletedQuizzes,
+            manualRewardLabels,
             pendingCreatedQuizzes,
             activityLogs,
             deletedBoardMessagesBySession: Object.fromEntries(
@@ -575,8 +631,10 @@ function persistState() {
             ),
         };
         fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(payload, null, 2), "utf8");
+        return true;
     } catch (error) {
         console.error("Failed to persist live board state", error);
+        return false;
     }
 }
 
@@ -598,6 +656,7 @@ function loadPersistedState() {
         tokenGrantLedger = payload?.tokenGrantLedger && typeof payload.tokenGrantLedger === "object" ? payload.tokenGrantLedger : {};
         rewardPayoutEntries = normalizeRewardPayoutEntries(payload?.rewardPayoutEntries);
         surveyRewardEntries = normalizeSurveyRewardEntries(payload?.surveyRewardEntries);
+        manualRewardLabels = payload?.manualRewardLabels && typeof payload.manualRewardLabels === "object" && !Array.isArray(payload.manualRewardLabels) ? payload.manualRewardLabels : {};
         deletedQuizzes = normalizeDeletedQuizzes(payload?.deletedQuizzes && typeof payload.deletedQuizzes === "object" ? payload.deletedQuizzes : {});
         pendingCreatedQuizzes = normalizePendingCreatedQuizzes(payload?.pendingCreatedQuizzes && typeof payload.pendingCreatedQuizzes === "object" ? payload.pendingCreatedQuizzes : {});
         activityLogs = normalizeActivityLogs(payload?.activityLogs);
